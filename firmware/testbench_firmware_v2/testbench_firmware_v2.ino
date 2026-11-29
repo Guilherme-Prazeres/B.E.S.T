@@ -27,6 +27,9 @@ enum TestPhase {
 
 TestPhase currentTestPhase = NONE;
 
+const int PWM_MAX = 1000;
+const int PWM_MIN = 2000;
+
 // Determined at runtime by the direction check: PWM_MAX or PWM_MIN
 int PULL_PWM   = PWM_MAX;
 int RETURN_PWM = PWM_MIN;
@@ -63,8 +66,6 @@ Servo Servo;
 unsigned long previousMillis = 0;
 const long interval = 50;
 const int SERVO_ARM = 1.5; //cm
-const int PWM_MAX = 1000;
-const int PWM_MIN = 2000;
 
 // Hardware Pin Definitions
 const int SERVO_PIN = 3;         // PD3
@@ -224,6 +225,101 @@ void readAndSendTelemetry() {
   }
 }
 
+// Returns true if the PC sent "STOP". Any other command that arrives during a
+// test is discarded, so a stray SERVO command cannot disturb the measurement.
+bool stopRequested() {
+  while (Serial.available() > 0) {
+    String incomingData = Serial.readStringUntil('\n');
+    incomingData.trim();
+    if (incomingData == "STOP") {
+      return true;
+    }
+  }
+  return false;
+}
+
+// Keeps sending telemetry for durationMs. Returns false as soon as a STOP arrives.
+bool testWait(unsigned long durationMs) {
+  unsigned long waitStart = millis();
+  while (millis() - waitStart <= durationMs) {
+    readAndSendTelemetry();
+    if (stopRequested()) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// Runs the whole max torque test. Returns true if it ran to the end and false
+// if it was aborted. directionKnown tells the caller whether RETURN_PWM is valid.
+bool runMaxTorqueTest(bool &directionKnown) {
+  // -------------------------------------------------------
+  // DIRECTION CHECK
+  // Probe the servo for a short burst and measure whether the
+  // load cell reading increases significantly. If it does NOT,
+  // the servo is wired/mounted backwards, so we swap PULL_PWM
+  // and RETURN_PWM for the whole test.
+  // -------------------------------------------------------
+  const float DIRECTION_THRESHOLD = 0.50;       // kgf.cm
+  const unsigned long DIRECTION_PROBE_MS = 600; // ms to probe
+
+  currentTestPhase = DIRECTION_CHECK;
+
+  // Flush the load cell and capture a stable baseline
+  if (!testWait(300)) return false;
+
+  // Snapshot the load cell value before moving
+  float baselineTorque = 0.0;
+  if (LoadCell.dataWaitingAsync()) LoadCell.updateAsync();
+  baselineTorque = (LoadCell.getData() * 0.001) * SERVO_ARM;
+
+  // Drive the servo for the probe duration
+  Servo.writeMicroseconds(PWM_MAX*0.7);
+  if (!testWait(DIRECTION_PROBE_MS)) return false;
+
+  // Read load cell after probe
+  float probeTorque = 0.0;
+  if (LoadCell.dataWaitingAsync()) LoadCell.updateAsync();
+  probeTorque = (LoadCell.getData() * 0.001) * SERVO_ARM;
+
+  // Return servo to neutral while we decide
+  Servo.writeMicroseconds(PWM_MIN);
+
+  // Evaluate direction
+  if ((probeTorque - abs(baselineTorque)) >= DIRECTION_THRESHOLD) {
+    // Load increased -> the probe direction is the correct pull direction
+    PULL_PWM   = PWM_MAX;
+    RETURN_PWM = PWM_MIN;
+  } else {
+    // Load did NOT increase (or went the wrong way) -> flip
+    PULL_PWM   = PWM_MIN;
+    RETURN_PWM = PWM_MAX;
+  }
+  directionKnown = true;
+
+  // Short pause so the servo settles before the real test
+  if (!testWait(500)) return false;
+
+  // -------------------------------------------------------
+  // MAIN TEST
+  // -------------------------------------------------------
+  currentTestPhase = STARTING;
+  if (!testWait(1000)) return false;
+
+  for (int pull = 1; pull <= 3; pull++) {
+    Servo.writeMicroseconds(PULL_PWM);
+    currentTestPhase = PULLING;
+    if (!testWait(2000)) return false;
+
+    Servo.writeMicroseconds(RETURN_PWM);
+    // Cooldown after every pull, including the last one
+    currentTestPhase = COOLDOWN;
+    if (!testWait(15000)) return false;
+  }
+
+  return true;
+}
+
 void loop() {
   // COMMAND ROUTER 
   if (Serial.available() > 0) {
@@ -286,101 +382,16 @@ void loop() {
 
     case MAX_TORQUE_TEST:
       {
-        // -------------------------------------------------------
-        // DIRECTION CHECK
-        // Probe the servo at 100% for a short burst and measure
-        // whether the load cell reading increases significantly.
-        // If it does NOT, the servo is wired/mounted backwards,
-        // so we swap PULL_PWM and RETURN_PWM for the whole test.
-        // -------------------------------------------------------
-        const float DIRECTION_THRESHOLD = 0.50; // kgf.cm
-        const unsigned long DIRECTION_PROBE_MS = 600; // ms at 100% to probe
+        bool directionKnown = false;
+        bool completed = runMaxTorqueTest(directionKnown);
 
-        currentTestPhase = DIRECTION_CHECK;
-
-        // Flush the load cell and capture a stable baseline
-        // (let the async loop settle for a moment first)
-        unsigned long dirFlushStart = millis();
-        while (millis() - dirFlushStart < 300) {
-          readAndSendTelemetry();
+        if (!completed) {
+          // Aborted by the PC: release the load right away.
+          // Before the direction check finishes, PWM_MIN is the neutral it uses.
+          Servo.writeMicroseconds(directionKnown ? RETURN_PWM : PWM_MIN);
         }
 
-        // Snapshot the load cell value before moving
-        float baselineTorque = 0.0;
-        if (LoadCell.dataWaitingAsync()) LoadCell.updateAsync();
-        baselineTorque = (LoadCell.getData() * 0.001) * SERVO_ARM;
-
-        // Drive to 100% for the probe duration
-        Servo.writeMicroseconds(PWM_MAX*0.7);
-        unsigned long probeStart = millis();
-        while (millis() - probeStart < DIRECTION_PROBE_MS) {
-          readAndSendTelemetry();
-        }
-
-        // Read load cell after probe
-        float probeTorque = 0.0;
-        if (LoadCell.dataWaitingAsync()) LoadCell.updateAsync();
-        probeTorque = (LoadCell.getData() * 0.001) * SERVO_ARM;
-
-        // Return servo to neutral while we decide
-        Servo.writeMicroseconds(PWM_MIN);
-
-        // Evaluate direction
-        if ((probeTorque - abs(baselineTorque)) >= DIRECTION_THRESHOLD) {
-          // Load increased → 100% is the correct pull direction
-          PULL_PWM   = PWM_MAX;
-          RETURN_PWM = PWM_MIN;
-        } else {
-          // Load did NOT increase (or went the wrong way) → flip
-          PULL_PWM   = PWM_MIN;
-          RETURN_PWM = PWM_MAX;
-        }
-
-        // Short pause so the servo settles before the real test
-        unsigned long dirSettleStart = millis();
-        while (millis() - dirSettleStart < 500) {
-          readAndSendTelemetry();
-        }
-
-        // -------------------------------------------------------
-        // MAIN TEST (unchanged logic, now uses PULL_PWM/RETURN_PWM)
-        // -------------------------------------------------------
-        currentTestPhase = STARTING;
-        unsigned long stabilizeStart = millis();
-        while (millis() - stabilizeStart <= 1000) {
-          readAndSendTelemetry();
-        }
-
-        for (int pull = 1; pull <= 3; pull++) {
-
-          Servo.writeMicroseconds(PULL_PWM);
-
-          currentTestPhase = PULLING;
-          unsigned long pullStartTime = millis();
-          unsigned long pullDuration = 2000;
-
-          while (millis() - pullStartTime <= pullDuration) {
-            readAndSendTelemetry(); 
-          }
-
-          Servo.writeMicroseconds(RETURN_PWM);
-
-          if (pull < 3) {
-            currentTestPhase = COOLDOWN;
-            unsigned long cooldownStart = millis();
-            while (millis() - cooldownStart <= 15000) {
-              readAndSendTelemetry();
-            }
-          }
-        }
-
-        currentTestPhase = COOLDOWN;
-        unsigned long finalStabilizeStart = millis();
-        while (millis() - finalStabilizeStart <= 15000) {
-          readAndSendTelemetry();
-        }
-        
-        currentTestPhase = NONE; 
+        currentTestPhase = NONE;
         currentState = IDLE;
       }
       break;

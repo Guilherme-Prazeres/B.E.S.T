@@ -1,38 +1,56 @@
+from PyQt6.QtCore import QTimer
+
+# Must match PWM_MIN / PWM_MAX in the firmware: 0% -> 2000 µs, 100% -> 1000 µs
+PULSE_AT_0 = 2000
+PULSE_AT_100 = 1000
+SEND_INTERVAL_MS = 50
+
+
 class ManualController:
     def __init__(self, ui, com_controller):
         self.ui = ui
         self.com_controller = com_controller
-        
-        # Configure the slider limits (0 to 100%)
-        self.ui.ManualControl_dial.setMinimum(0)
-        self.ui.ManualControl_dial.setMaximum(100)
-        self.ui.ManualControl_dial.setValue(0)
-        
-        # Connect slider signal (triggers ONLY when the user releases the mouse)
-        self.ui.ManualControl_dial.sliderMoved.connect(self.on_slider_released)
-        
-        # Connect button signals
-        # Mapping based on the button text in your UI file:
-        # ManualControl_100_button -> "0%"
-        # ManualControl_50_button -> "50%"
-        # ManualControl_0_button -> "100%"
-        self.ui.ManualControl_100_button.clicked.connect(lambda: self.set_and_send(0.0))
-        self.ui.ManualControl_50_button.clicked.connect(lambda: self.set_and_send(0.5))
-        self.ui.ManualControl_0_button.clicked.connect(lambda: self.set_and_send(1.0))
+        self._last_sent = None
 
-    def on_slider_released(self):
-        # Convert slider value (0-100) to a float between 0.0 and 1.0
-        float_value = self.ui.ManualControl_dial.value() / 100.0
-        self.send_to_arduino(float_value)
+        # Limits how often SERVO commands go out while the slider is dragged
+        self._throttle = QTimer()
+        self._throttle.setSingleShot(True)
+        self._throttle.setInterval(SEND_INTERVAL_MS)
+        self._throttle.timeout.connect(self._flush)
 
-    def set_and_send(self, float_value):
-        # Update the UI slider visually
-        slider_value = int(float_value * 100)
-        self.ui.ManualControl_dial.setValue(slider_value)
-        # Send the value
-        self.send_to_arduino(float_value)
+        self.ui.servoSlider.valueChanged.connect(self.on_value_changed)
+        self.ui.presetGroup.idClicked.connect(self.on_preset)
 
-    def send_to_arduino(self, value):
-        # Format the string as "0,<value>". Example: "0,0.50"
-        command = f"SERVO,{value:.2f}"
-        self.com_controller.send_command(command)
+        self._sync_labels(self.ui.servoSlider.value())
+
+    def on_value_changed(self, value):
+        self._sync_labels(value)
+        if not self._throttle.isActive():
+            self._flush()
+
+    def on_preset(self, value):
+        # Always resend on a preset click, even if the slider is already there
+        self._last_sent = None
+        self.ui.servoSlider.setValue(value)
+        self._sync_presets()
+        self._flush()
+
+    def _sync_presets(self):
+        value = self.ui.servoSlider.value()
+        for preset, button in self.ui.presetButtons.items():
+            button.setChecked(preset == value)
+
+    def _sync_labels(self, value):
+        pulse = PULSE_AT_0 + (PULSE_AT_100 - PULSE_AT_0) * value / 100
+        self.ui.servoValueLabel.setText(f"{value} %")
+        self.ui.servoPulseLabel.setText(f"{pulse:.0f} µs")
+        self._sync_presets()
+
+    def _flush(self):
+        value = self.ui.servoSlider.value()
+        if value == self._last_sent:
+            return
+        self._last_sent = value
+        # Format the string as "SERVO,<value>". Example: "SERVO,0.50"
+        self.com_controller.send_command(f"SERVO,{value / 100.0:.2f}")
+        self._throttle.start()
